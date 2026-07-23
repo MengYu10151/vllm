@@ -42,6 +42,6 @@ docker run --rm --gpus all --ipc=host --network=host \
 ```
 
 The default script profile is the 64K anchor configuration: single-node
-TP4/DP2/PP1/EP, 30.5 GiB fixed KV cache, and 26624 max batched tokens. The
+TP4/DP2/PP1/EP, 30 GiB fixed KV cache, and 26624 max batched tokens. The
 parallel and memory settings can be overridden with environment variables,
 for example `TP_SIZE=4 DP_SIZE=1` for a four-GPU functional smoke test.
