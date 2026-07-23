@@ -74,7 +74,9 @@ def consume_sse_line(
     for choice in payload.get("choices") or []:
         text = choice.get("text")
         token_ids = choice.get("token_ids")
-        if text:
+        # A generated token may detokenize to an empty string. Count a
+        # non-finish completion chunk as a token event even when text == "".
+        if text is not None and choice.get("finish_reason") is None:
             output_tokens += 1
         elif token_ids:
             output_tokens += len(token_ids)
