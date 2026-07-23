@@ -697,7 +697,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     enable=(
                         aux_streams is not None and self.enable_post_gemm_aux_streams
                     ),
-                    enqueue_default_first=self.enqueue_default_before_indexer,
+                    enqueue_default_first=(
+                        self.enqueue_default_before_indexer
+                        or envs.VLLM_DSV4_POST_GEMM_DEFAULT_FIRST
+                    ),
                 )
         elif self.compressor is not None:
             # wq_b + kv_insert on default, compressor on aux.

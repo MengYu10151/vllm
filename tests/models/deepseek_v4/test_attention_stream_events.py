@@ -158,3 +158,58 @@ def test_attention_overlap_uses_capture_private_events(monkeypatch) -> None:
     )
 
     assert calls == [(captured_events[0], tuple(captured_events[1:3]))]
+
+
+def test_post_gemm_default_stream_order_env_override(monkeypatch) -> None:
+    enqueue_default_first = []
+
+    def fake_execute_in_parallel(
+        default_fn,
+        aux_fns,
+        start_event,
+        done_events,
+        aux_streams,
+        enable,
+        **kwargs,
+    ):
+        del default_fn, start_event, done_events, aux_streams, enable
+        enqueue_default_first.append(kwargs["enqueue_default_first"])
+        return torch.empty(1), [None] * len(aux_fns)
+
+    monkeypatch.setenv("VLLM_DSV4_POST_GEMM_DEFAULT_FIRST", "1")
+    monkeypatch.setattr(
+        attention_module, "execute_in_parallel", fake_execute_in_parallel
+    )
+    monkeypatch.setattr(
+        attention_module,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=None),
+    )
+
+    events = [object() for _ in range(3)]
+    layer = SimpleNamespace(
+        aux_stream_list=[object(), object(), object()],
+        compressor=object(),
+        indexer=object(),
+        _post_gemm_event_lease=lambda: nullcontext(events),
+        enqueue_default_before_indexer=False,
+        enable_post_gemm_aux_streams=True,
+        indexer_rotary_emb=object(),
+        rotary_emb=object(),
+        forward_mqa=lambda *args: None,
+    )
+    tensor = torch.empty(1)
+
+    attention_module.DeepseekV4Attention.attention_impl(
+        layer,
+        tensor,
+        tensor,
+        tensor,
+        tensor,
+        tensor,
+        tensor,
+        tensor,
+        tensor,
+    )
+
+    assert enqueue_default_first == [True]
