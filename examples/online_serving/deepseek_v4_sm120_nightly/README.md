@@ -1,0 +1,45 @@
+# DeepSeek V4 Pro on SM120 from vLLM Nightly
+
+This recipe derives from the official vLLM nightly image at commit
+`387189c42997b27e2c04b5d97ef8190ffa2bf909`.
+
+The base image already contains:
+
+- DeepGEMM commit `a6b593d2826719dcf4892609af7b84ee23aaf32a`, which includes
+  DeepGEMM PR 324 for SM120.
+- The upstream FlashInfer sparse MLA implementation for SM120.
+- The graph-safe multi-token decode fix from FlashInfer PR 3871.
+
+This derived image adds:
+
+- FlashInfer PR 3817's SM120 sparse-MLA decode dispatch for `topk=256`.
+- FlashInfer PR 3834's SM120 sparse-MLA prefill dispatch for `topk=256`.
+- No-MTP memory allocation guards for DeepSeek V4.
+- Optional default-stream-first post-GEMM scheduling, enabled by
+  `VLLM_DSV4_POST_GEMM_DEFAULT_FIRST=1`.
+
+The old experimental B12X backend is not part of upstream vLLM and is not
+included in this image. This recipe tests the official FlashInfer and DeepGEMM
+path.
+
+## Build
+
+```bash
+docker build \
+  -f examples/online_serving/deepseek_v4_sm120_nightly/Dockerfile \
+  -t local/vllm-dsv4-sm120:nightly-387189c-topk256-20260723 \
+  .
+```
+
+## Serve
+
+```bash
+docker run --rm --gpus all --ipc=host --network=host \
+  --ulimit memlock=-1 --ulimit stack=67108864 \
+  -v /raid:/raid \
+  local/vllm-dsv4-sm120:nightly-387189c-topk256-20260723 \
+  serve-dsv4-sm120
+```
+
+The script uses a single-node TP2/DP4/EP configuration and a unified serve
+profile intended for prefix-ratio 0.8 prefill sweeps through 90K input length.
