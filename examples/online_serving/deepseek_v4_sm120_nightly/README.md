@@ -42,7 +42,7 @@ docker run --rm --gpus all --ipc=host --network=host \
 ```
 
 The default script profile is the 64K anchor configuration: single-node
-TP4/DP2/PP1/EP, a 70000-token model limit, 30 GiB fixed KV cache, and 26624
+TP4/DP2/PP1/EP, a 70000-token model limit, 30.3 GiB fixed KV cache, and 26624
 max batched tokens. The official nightly currently cannot combine the old
 94208-token limit with enough warmup headroom on this 96 GB setup, so 90K
 inputs need a separate memory-tuning profile. The parallel and memory settings
