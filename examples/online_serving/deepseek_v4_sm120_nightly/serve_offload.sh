@@ -5,6 +5,17 @@ MODEL_PATH="${MODEL_PATH:-/raid/models/DeepSeek-V4-Pro}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-DeepSeek-V4-Pro}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
+TP_SIZE="${TP_SIZE:-4}"
+PP_SIZE="${PP_SIZE:-1}"
+DP_SIZE="${DP_SIZE:-2}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-94208}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-26624}"
+GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.94}"
+KV_CACHE_MEMORY_BYTES="${KV_CACHE_MEMORY_BYTES:-32749125632}"
+OFFLOAD_GROUP_SIZE="${OFFLOAD_GROUP_SIZE:-16}"
+OFFLOAD_NUM_IN_GROUP="${OFFLOAD_NUM_IN_GROUP:-15}"
+OFFLOAD_PREFETCH_STEP="${OFFLOAD_PREFETCH_STEP:-2}"
 
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,4,1,5,2,6,3,7}"
 export VLLM_DSV4_POST_GEMM_DEFAULT_FIRST=1
@@ -17,26 +28,26 @@ exec vllm serve "${MODEL_PATH}" \
   --port "${PORT}" \
   --trust-remote-code \
   --distributed-executor-backend mp \
-  --tensor-parallel-size 2 \
-  --pipeline-parallel-size 1 \
-  --data-parallel-size 4 \
+  --tensor-parallel-size "${TP_SIZE}" \
+  --pipeline-parallel-size "${PP_SIZE}" \
+  --data-parallel-size "${DP_SIZE}" \
   --enable-expert-parallel \
   --enforce-eager \
   --numa-bind \
-  --max-model-len 94208 \
-  --max-num-seqs 32 \
-  --max-num-batched-tokens 13312 \
-  --gpu-memory-utilization 0.94 \
-  --kv-cache-memory-bytes 25769803776 \
+  --max-model-len "${MAX_MODEL_LEN}" \
+  --max-num-seqs "${MAX_NUM_SEQS}" \
+  --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}" \
+  --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}" \
+  --kv-cache-memory-bytes "${KV_CACHE_MEMORY_BYTES}" \
   --kv-cache-dtype fp8_e4m3 \
   --enable-prefix-caching \
   --max-num-partial-prefills 1 \
   --max-long-partial-prefills 1 \
   --long-prefill-token-threshold 0 \
   --offload-backend prefetch \
-  --offload-group-size 16 \
-  --offload-num-in-group 15 \
-  --offload-prefetch-step 2 \
+  --offload-group-size "${OFFLOAD_GROUP_SIZE}" \
+  --offload-num-in-group "${OFFLOAD_NUM_IN_GROUP}" \
+  --offload-prefetch-step "${OFFLOAD_PREFETCH_STEP}" \
   --offload-params \
     w13_weight \
     w2_weight \

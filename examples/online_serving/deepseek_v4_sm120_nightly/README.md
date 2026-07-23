@@ -41,5 +41,7 @@ docker run --rm --gpus all --ipc=host --network=host \
   serve-dsv4-sm120
 ```
 
-The script uses a single-node TP2/DP4/EP configuration and a unified serve
-profile intended for prefix-ratio 0.8 prefill sweeps through 90K input length.
+The default script profile is the 64K anchor configuration: single-node
+TP4/DP2/PP1/EP, 30.5 GiB fixed KV cache, and 26624 max batched tokens. The
+parallel and memory settings can be overridden with environment variables,
+for example `TP_SIZE=4 DP_SIZE=1` for a four-GPU functional smoke test.
