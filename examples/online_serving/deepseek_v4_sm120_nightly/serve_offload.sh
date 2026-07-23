@@ -41,8 +41,6 @@ exec vllm serve "${MODEL_PATH}" \
   --kv-cache-memory-bytes "${KV_CACHE_MEMORY_BYTES}" \
   --kv-cache-dtype fp8_e4m3 \
   --enable-prefix-caching \
-  --max-num-partial-prefills 1 \
-  --max-long-partial-prefills 1 \
   --long-prefill-token-threshold 0 \
   --offload-backend prefetch \
   --offload-group-size "${OFFLOAD_GROUP_SIZE}" \
