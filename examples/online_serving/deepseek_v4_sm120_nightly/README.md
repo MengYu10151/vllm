@@ -17,6 +17,9 @@ This derived image adds:
 - No-MTP memory allocation guards for DeepSeek V4.
 - Optional default-stream-first post-GEMM scheduling, enabled by
   `VLLM_DSV4_POST_GEMM_DEFAULT_FIRST=1`.
+- A memory-safe 64K serve profile that disables the maximum-shape
+  FlashInfer autotune warmup while keeping the FlashInfer sparse MLA backend
+  enabled.
 
 The old experimental B12X backend is not part of upstream vLLM and is not
 included in this image. This recipe tests the official FlashInfer and DeepGEMM

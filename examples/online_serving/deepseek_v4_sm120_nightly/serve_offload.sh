@@ -53,6 +53,7 @@ exec vllm serve "${MODEL_PATH}" \
     w13_weight_scale \
     w2_weight_scale \
   --attention-backend FLASHINFER_MLA_SPARSE_DSV4 \
+  --no-enable-flashinfer-autotune \
   --moe-backend deep_gemm \
   --linear-backend deep_gemm \
   --all2all-backend allgather_reducescatter \
