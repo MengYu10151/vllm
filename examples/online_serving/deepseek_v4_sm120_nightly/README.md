@@ -53,3 +53,23 @@ cannot combine the old
 inputs need a separate memory-tuning profile. The parallel and memory settings
 can be overridden with environment variables, for example
 `TP_SIZE=4 DP_SIZE=1` for a four-GPU functional smoke test.
+
+## Strict 64K benchmark
+
+Use the strict runner for the 64K, prefix-ratio 0.8 anchor. It preserves the
+original benchmark's `new_compute_length`, concurrency, workload, and
+`dp_size` multiplier calculation, but refuses to write a result unless every
+HTTP/SSE request succeeds and returns an output token.
+
+```bash
+python3 \
+  examples/online_serving/deepseek_v4_sm120_nightly/strict_prefill_benchmark.py \
+  --base-url http://127.0.0.1:8000 \
+  --model DeepSeek-V4-Pro \
+  --input-length-k 64 \
+  --prefix-ratio 0.8 \
+  --chunk-size-k 64 \
+  --dp-size 8 \
+  --warmup-prefix-requests 4 \
+  --save-dir /raid/vllm_nightly_dsv4_20260723/results
+```
