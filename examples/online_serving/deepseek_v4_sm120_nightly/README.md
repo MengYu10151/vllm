@@ -61,6 +61,11 @@ original benchmark's `new_compute_length`, concurrency, workload, and
 `dp_size` multiplier calculation, but refuses to write a result unless every
 HTTP/SSE request succeeds and returns an output token.
 
+Here `--dp-size` keeps the legacy benchmark meaning: it multiplies the number
+of client requests and defaults the prefix warmup count to `2 * dp_size`. It
+does not describe the server's actual DP topology, which is DP2 in the default
+serve profile.
+
 ```bash
 python3 \
   examples/online_serving/deepseek_v4_sm120_nightly/strict_prefill_benchmark.py \
@@ -70,6 +75,5 @@ python3 \
   --prefix-ratio 0.8 \
   --chunk-size-k 64 \
   --dp-size 8 \
-  --warmup-prefix-requests 4 \
   --save-dir /raid/vllm_nightly_dsv4_20260723/results
 ```

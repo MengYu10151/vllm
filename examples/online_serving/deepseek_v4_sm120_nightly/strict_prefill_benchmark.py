@@ -202,9 +202,12 @@ async def benchmark(args: argparse.Namespace) -> dict[str, Any]:
         prefix_ids=prefix_ids,
         seed=args.seed + 1,
     )
-    warmup_prompts = [
-        list(global_prompt) for _ in range(args.warmup_prefix_requests)
-    ]
+    warmup_prefix_requests = (
+        args.warmup_prefix_requests
+        if args.warmup_prefix_requests is not None
+        else args.dp_size * 2
+    )
+    warmup_prompts = [list(global_prompt) for _ in range(warmup_prefix_requests)]
 
     timeout = aiohttp.ClientTimeout(total=args.timeout_seconds)
     connector = aiohttp.TCPConnector(limit=0)
@@ -244,7 +247,7 @@ async def benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "workload": workload,
         "dp_size_multiplier": args.dp_size,
         "num_requests": num_requests,
-        "warmup_prefix_requests": args.warmup_prefix_requests,
+        "warmup_prefix_requests": warmup_prefix_requests,
         "duration_seconds": duration,
         "prefill_throughput_tokens_per_second": throughput,
         "requests": [asdict(result) for result in request_results],
@@ -258,10 +261,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--input-length-k", type=float, default=64)
     parser.add_argument("--prefix-ratio", type=float, default=0.8)
     parser.add_argument("--chunk-size-k", type=int, default=64)
-    parser.add_argument("--dp-size", type=int, default=8)
+    parser.add_argument(
+        "--dp-size",
+        type=int,
+        default=8,
+        help=(
+            "Legacy benchmark request multiplier. This is not necessarily "
+            "the server's data-parallel size."
+        ),
+    )
     parser.add_argument("--workload", type=int, default=5)
     parser.add_argument("--single-workload", type=int, default=2)
-    parser.add_argument("--warmup-prefix-requests", type=int, default=4)
+    parser.add_argument(
+        "--warmup-prefix-requests",
+        type=int,
+        default=None,
+        help="Defaults to 2 * --dp-size, matching the original benchmark.",
+    )
     parser.add_argument("--subtract-tail-tokens", type=int, default=100)
     parser.add_argument("--timeout-seconds", type=float, default=6000)
     parser.add_argument("--seed", type=int, default=20260723)
