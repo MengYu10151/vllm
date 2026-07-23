@@ -30,7 +30,7 @@ path.
 ```bash
 docker build \
   -f examples/online_serving/deepseek_v4_sm120_nightly/Dockerfile \
-  -t local/vllm-dsv4-sm120:nightly-387189c-topk256-20260723 \
+  -t local/vllm-dsv4-sm120:nightly-387189c-topk256-r2-20260723 \
   .
 ```
 
@@ -40,7 +40,7 @@ docker build \
 docker run --rm --gpus all --ipc=host --network=host \
   --ulimit memlock=-1 --ulimit stack=67108864 \
   -v /raid:/raid \
-  local/vllm-dsv4-sm120:nightly-387189c-topk256-20260723 \
+  local/vllm-dsv4-sm120:nightly-387189c-topk256-r2-20260723 \
   serve-dsv4-sm120
 ```
 

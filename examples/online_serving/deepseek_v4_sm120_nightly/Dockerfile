@@ -2,6 +2,7 @@ FROM vllm/vllm-openai:nightly@sha256:9894a751bdd23059d922cab4d4a27e826fb0a69dad7
 
 LABEL org.opencontainers.image.source="https://github.com/maureen1111/vllm"
 LABEL local.vllm.base_commit="387189c42997b27e2c04b5d97ef8190ffa2bf909"
+LABEL local.vllm.patch_commit="02917ee53"
 LABEL local.flashinfer.topk256_prs="3817,3834"
 
 COPY vllm/envs.py /usr/local/lib/python3.12/dist-packages/vllm/envs.py
