@@ -373,8 +373,14 @@ class DeepseekV4MegaMoEExperts(nn.Module):
 
     def _check_runtime_supported(self) -> None:
         device = self.w13_weight.device
-        if torch.cuda.get_device_capability(device)[0] != 10:
-            raise NotImplementedError("DeepGEMM MegaMoE requires SM100 GPUs.")
+        if device.type == "cuda":
+            device_capability = torch.cuda.get_device_capability(device)
+        else:
+            device_capability = torch.cuda.get_device_capability(
+                torch.cuda.current_device()
+            )
+        if device_capability[0] not in (10, 12):
+            raise NotImplementedError("DeepGEMM MegaMoE requires SM100/SM120 GPUs.")
         if self.hidden_size % 128 != 0 or self.intermediate_size % 128 != 0:
             raise ValueError(
                 "DeepGEMM MegaMoE requires hidden and intermediate sizes "
@@ -1495,7 +1501,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # refreshes it correctly across captured shapes. Only allocated on
         # the last PP rank — that's where MTP target hidden states are
         # produced.
-        if get_pp_group().is_last_rank:
+        if (
+            get_pp_group().is_last_rank
+            and vllm_config.speculative_config is not None
+        ):
             self._mtp_hidden_buffer = torch.empty(
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 self.hc_dim,
@@ -1607,9 +1616,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": hidden_states})
 
-        # Stash pre-hc_head residual for the MTP draft (captured copy_).
-        num_tokens = hidden_states.shape[0]
-        self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
+        if self._mtp_hidden_buffer is not None:
+            # Stash pre-hc_head residual for the MTP draft (captured copy_).
+            num_tokens = hidden_states.shape[0]
+            self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
 
         hidden_states = hc_head_fused_kernel_tilelang(
             hidden_states,

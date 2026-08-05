@@ -5,6 +5,7 @@ DeepseekV4 MLA Attention Layer
 """
 
 from abc import ABC, abstractmethod
+import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -636,6 +637,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             aux_streams,
             enable=hidden_states.shape[0]
             <= envs.VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD,
+            enqueue_default_first=(
+                os.environ.get("VLLM_DSV4_INPUT_GEMM_DEFAULT_FIRST", "0") == "1"
+            ),
         )
 
         return qr_kv, kv_score, indexer_kv_score, indexer_weights
@@ -697,7 +701,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     enable=(
                         aux_streams is not None and self.enable_post_gemm_aux_streams
                     ),
-                    enqueue_default_first=self.enqueue_default_before_indexer,
+                    enqueue_default_first=(
+                        self.enqueue_default_before_indexer
+                        or os.environ.get(
+                            "VLLM_DSV4_POST_GEMM_DEFAULT_FIRST", "0"
+                        )
+                        == "1"
+                    ),
                 )
         elif self.compressor is not None:
             # wq_b + kv_insert on default, compressor on aux.

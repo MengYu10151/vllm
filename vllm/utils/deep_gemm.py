@@ -257,9 +257,27 @@ def _lazy_init() -> None:
     if _dg is None:
         return
 
-    # Enable PDL for DeepGEMM on architectures that support it (SM90+).
+    # Keep the defaults unchanged, but allow overlap experiments to reserve
+    # SM capacity for kernels running on another stream.
+    pdl_enabled = os.environ.get("VLLM_DEEP_GEMM_PDL", "1") != "0"
     if current_platform.is_arch_support_pdl():
-        _apply_pdl(_dg, True)
+        _apply_pdl(_dg, pdl_enabled)
+
+    num_sms = os.environ.get("VLLM_DEEP_GEMM_NUM_SMS", "")
+    if num_sms:
+        value = int(num_sms)
+        if value <= 0:
+            raise ValueError("VLLM_DEEP_GEMM_NUM_SMS must be positive")
+        _dg.set_num_sms(value)
+        logger.info_once("DeepGEMM max SM count set to %d.", value)
+
+    tc_util = os.environ.get("VLLM_DEEP_GEMM_TC_UTIL", "")
+    if tc_util:
+        value = int(tc_util)
+        if not 0 < value <= 100:
+            raise ValueError("VLLM_DEEP_GEMM_TC_UTIL must be in [1, 100]")
+        _dg.set_tc_util(value)
+        logger.info_once("DeepGEMM tensor-core utilization set to %d%%.", value)
     _cublaslt_gemm_nt_impl = getattr(_dg, "cublaslt_gemm_nt", None)
     _fp8_gemm_nt_impl = getattr(_dg, "fp8_gemm_nt", None)
     _fp8_einsum_impl = getattr(_dg, "fp8_einsum", None)

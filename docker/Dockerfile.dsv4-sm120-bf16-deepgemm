@@ -1,0 +1,63 @@
+# syntax=docker/dockerfile:1.7
+
+# This image supplies the validated CUDA 13.2, PyTorch 2.12, B12X,
+# FlashInfer and NCCL toolchain. DeepGEMM and vLLM are rebuilt below.
+ARG TOOLCHAIN_IMAGE=voipmonitor/vllm:fathomless-firmament-v16-vllm8f86f42-b12xfe06f49-fi801d57a-cu132-20260714
+FROM ${TOOLCHAIN_IMAGE}
+
+ARG DEEPGEMM_REPO=https://github.com/deepseek-ai/DeepGEMM.git
+ARG DEEPGEMM_COMMIT=a6b593d2826719dcf4892609af7b84ee23aaf32a
+ARG VLLM_VERSION_OVERRIDE=0.11.2.dev280+dsv4.sm120.bf16.deepgemm.repro
+ARG MAX_JOBS=16
+ARG NVCC_THREADS=4
+
+ENV TORCH_CUDA_ARCH_LIST=12.0a \
+    FLASHINFER_CUDA_ARCH_LIST=12.0f \
+    VLLM_USE_PRECOMPILED=0 \
+    VLLM_USE_DEEP_GEMM=1 \
+    VLLM_USE_DEEP_GEMM_E8M0=1 \
+    VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES=1
+
+SHELL ["/bin/bash", "-euxo", "pipefail", "-c"]
+
+# Rebuild DeepGEMM from the exact upstream revision used by the validated
+# image. There are no local DeepGEMM source changes in this reproduction.
+RUN rm -rf /tmp/deepgemm-src /tmp/deepgemm-wheel \
+    && git clone --filter=blob:none --no-checkout "${DEEPGEMM_REPO}" /tmp/deepgemm-src \
+    && git -C /tmp/deepgemm-src fetch --depth=1 origin "${DEEPGEMM_COMMIT}" \
+    && git -C /tmp/deepgemm-src checkout --detach FETCH_HEAD \
+    && git -C /tmp/deepgemm-src submodule update --init --recursive --depth=1 \
+    && test "$(git -C /tmp/deepgemm-src rev-parse HEAD)" = "${DEEPGEMM_COMMIT}" \
+    && mkdir -p /tmp/deepgemm-wheel \
+    && DG_FORCE_BUILD=1 DG_USE_LOCAL_VERSION=1 \
+       python3 -m pip wheel --no-build-isolation --no-deps \
+       --wheel-dir /tmp/deepgemm-wheel /tmp/deepgemm-src \
+    && python3 -m pip uninstall -y deep_gemm \
+    && python3 -m pip install --no-deps --force-reinstall \
+       /tmp/deepgemm-wheel/deep_gemm-*.whl \
+    && rm -rf /tmp/deepgemm-src /tmp/deepgemm-wheel
+
+# Build this checked-out private-fork branch from source. The build context
+# must be the vLLM repository root.
+RUN rm -rf /opt/vllm
+COPY . /opt/vllm
+WORKDIR /opt/vllm
+
+RUN VLLM_VERSION_OVERRIDE="${VLLM_VERSION_OVERRIDE}" \
+    MAX_JOBS="${MAX_JOBS}" \
+    NVCC_THREADS="${NVCC_THREADS}" \
+    python3 -m pip wheel --no-build-isolation --no-deps \
+      --wheel-dir /tmp/vllm-wheel /opt/vllm \
+    && python3 -m pip uninstall -y vllm \
+    && python3 -m pip install --no-deps --force-reinstall \
+      /tmp/vllm-wheel/vllm-*.whl \
+    && rm -rf /tmp/vllm-wheel /root/.cache/pip
+
+COPY docker/verify_dsv4_sm120_bf16_deepgemm.py /usr/local/bin/
+RUN python3 /usr/local/bin/verify_dsv4_sm120_bf16_deepgemm.py
+
+LABEL org.opencontainers.image.title="DS V4 SM120 BF16 DeepGEMM source reproduction" \
+      org.opencontainers.image.description="vLLM and DeepGEMM rebuilt from pinned source revisions" \
+      org.opencontainers.image.revision="vllm-base-8f86f425_deepgemm-a6b593d_flashinfer-801d57a_b12x-fe06f49"
+
+WORKDIR /

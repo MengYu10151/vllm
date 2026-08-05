@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -31,6 +32,20 @@ from vllm.utils.flashinfer import (
 )
 
 logger = init_logger(__name__)
+
+
+def _optional_bool_env(name: str) -> bool | None:
+    value = os.getenv(name)
+    if value is None or value == "":
+        return None
+    value = value.lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"{name} must be a boolean value, got {value!r}"
+    )
 
 
 def is_valid_flashinfer_cutlass_fused_moe(
@@ -91,6 +106,36 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         self.out_dtype = moe_config.in_dtype
         self.use_dp = moe_config.moe_parallel_config.dp_size > 1
         # Enables DeepSeek-style FP8 block-scale path:
+        self.tune_max_num_tokens = int(
+            os.getenv("VLLM_FLASHINFER_MOE_TUNE_MAX_TOKENS", "8192")
+        )
+        if self.tune_max_num_tokens <= 0:
+            raise ValueError(
+                "VLLM_FLASHINFER_MOE_TUNE_MAX_TOKENS must be positive"
+            )
+        self.exec_chunk_tokens = int(
+            os.getenv("VLLM_FLASHINFER_MOE_EXEC_CHUNK_TOKENS", "0")
+        )
+        if self.exec_chunk_tokens < 0:
+            raise ValueError(
+                "VLLM_FLASHINFER_MOE_EXEC_CHUNK_TOKENS must be non-negative"
+            )
+        self.enable_pdl = _optional_bool_env(
+            "VLLM_FLASHINFER_MOE_ENABLE_PDL"
+        )
+        self.use_fused_finalize = _optional_bool_env(
+            "VLLM_FLASHINFER_MOE_FUSED_FINALIZE"
+        )
+        if self.use_fused_finalize is None:
+            self.use_fused_finalize = True
+        logger.info_once(
+            "FlashInfer MoE runtime knobs: tune_max_num_tokens=%d, "
+            "exec_chunk_tokens=%d, enable_pdl=%s, use_fused_finalize=%s",
+            self.tune_max_num_tokens,
+            self.exec_chunk_tokens,
+            self.enable_pdl,
+            self.use_fused_finalize,
+        )
         # - pass per-block weight scales to the kernel
         # - skip input activation quantization (kernel applies scaling)
         self.use_deepseek_fp8_block_scale = quant_config.is_block_quantized
@@ -409,31 +454,61 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             fc1_expert_weights = w1
             fc2_expert_weights = w2
 
-        _ = flashinfer_cutlass_fused_moe(
-            input=hidden_states,
-            token_selected_experts=topk_ids.to(torch.int),
-            token_final_scales=topk_weights,
-            fc1_expert_weights=fc1_expert_weights,
-            fc2_expert_weights=fc2_expert_weights,
-            fc1_expert_biases=fc1_expert_biases,
-            fc2_expert_biases=fc2_expert_biases,
-            swiglu_alpha=swiglu_alpha,
-            swiglu_beta=swiglu_beta,
-            swiglu_limit=swiglu_limit,
-            output=output,
-            output_dtype=self.out_dtype,
-            quant_scales=quant_scales,
-            input_sf=a1q_scale,
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
-            ep_size=self.ep_size,
-            ep_rank=self.ep_rank,
-            activation_type=activation_str_to_value_map[activation],
-            # Informs FlashInfer to use the block-scale decoding path when True
-            use_deepseek_fp8_block_scale=self.use_deepseek_fp8_block_scale,
-            use_mxfp8_act_scaling=use_mxfp8_act_scaling,
-            use_w4_group_scaling=use_w4_group_scaling,
-        )
+        num_tokens = hidden_states.shape[0]
+        # Explicit DP routing can temporarily leave an EP rank with no local
+        # expert tokens while peer ranks still participate in the step.
+        # FlashInfer's CUTLASS runner does not accept empty tensors and would
+        # otherwise build TMA descriptors with null global-memory addresses.
+        if num_tokens == 0:
+            return
+
+        chunk_tokens = self.exec_chunk_tokens or num_tokens
+        if num_tokens > chunk_tokens:
+            logger.info_once(
+                "Chunking FlashInfer MoE execution: total_tokens=%d, "
+                "chunk_tokens=%d",
+                num_tokens,
+                chunk_tokens,
+            )
+
+        for start in range(0, num_tokens, chunk_tokens):
+            end = min(start + chunk_tokens, num_tokens)
+            chunk_input_sf = a1q_scale
+            if (
+                chunk_input_sf is not None
+                and chunk_input_sf.ndim > 0
+                and chunk_input_sf.shape[0] == num_tokens
+            ):
+                chunk_input_sf = chunk_input_sf[start:end]
+
+            _ = flashinfer_cutlass_fused_moe(
+                input=hidden_states[start:end],
+                token_selected_experts=topk_ids[start:end].to(torch.int),
+                token_final_scales=topk_weights[start:end],
+                fc1_expert_weights=fc1_expert_weights,
+                fc2_expert_weights=fc2_expert_weights,
+                fc1_expert_biases=fc1_expert_biases,
+                fc2_expert_biases=fc2_expert_biases,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+                swiglu_limit=swiglu_limit,
+                output=output[start:end],
+                output_dtype=self.out_dtype,
+                quant_scales=quant_scales,
+                input_sf=chunk_input_sf,
+                tp_size=self.tp_size,
+                tp_rank=self.tp_rank,
+                ep_size=self.ep_size,
+                ep_rank=self.ep_rank,
+                activation_type=activation_str_to_value_map[activation],
+                # Informs FlashInfer to use the block-scale decoding path when True
+                use_deepseek_fp8_block_scale=self.use_deepseek_fp8_block_scale,
+                use_mxfp8_act_scaling=use_mxfp8_act_scaling,
+                use_w4_group_scaling=use_w4_group_scaling,
+                tune_max_num_tokens=self.tune_max_num_tokens,
+                enable_pdl=self.enable_pdl,
+                use_fused_finalize=self.use_fused_finalize,
+            )
 
     def moe_sum(self, input: torch.Tensor, output: torch.Tensor) -> None:
         # No support for LoRA in flashinfer_cutlass_fused_moe.

@@ -44,6 +44,7 @@ from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
 from vllm.distributed.parallel_state import (
     get_dcp_group,
+    get_ep_group,
     get_pp_group,
     get_tp_group,
     graph_capture,
@@ -478,7 +479,12 @@ class GPUModelRunner(
 
         self.check_ep_fault = False
         if parallel_config.data_parallel_size > 1 and self.model_config.is_moe:
-            self.check_ep_fault = get_ep_all2all_manager().support_fault_tolerance
+            ep_group = get_ep_group()
+            # EP_WITHIN_DP with TP=1 creates an EP group of size 1. In this
+            # case no device communicator/all2all manager is created, and
+            # there is no EP fault-tolerance path to query.
+            if ep_group.world_size > 1 and ep_group.device_communicator is not None:
+                self.check_ep_fault = get_ep_all2all_manager().support_fault_tolerance
 
         self.kv_cache_dtype = kv_cache_dtype_str_to_dtype(
             cache_config.cache_dtype, self.model_config
@@ -3523,6 +3529,11 @@ class GPUModelRunner(
         # Clamp speculative scheduler placeholders (-1) before embedding lookup.
         if self.speculative_config is not None:
             self.input_ids.gpu[:num_input_tokens].clamp_(min=0)
+
+        # DP padding is visible to model-specific token routing. Clear stale
+        # token IDs so padded rows cannot index a vocabulary/hash table OOB.
+        if num_input_tokens > num_scheduled_tokens:
+            self.input_ids.gpu[num_scheduled_tokens:num_input_tokens].zero_()
 
         # _prepare_inputs may reorder the batch, so we must gather multi
         # modal outputs after that to ensure the correct order
