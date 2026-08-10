@@ -234,6 +234,15 @@ def deepseek_v4_sparse_mla_attention_warmup(worker: "Worker") -> None:
         "Warming up DeepSeek V4 sparse MLA attention for mixed tokens=%s.",
         mixed_tokens,
     )
+    pcp_size = worker.vllm_config.parallel_config.prefill_context_parallel_size
+    if pcp_size > 2:
+        # The synthetic mixed prefill+decode batch is not supported above PCP2.
+        # Prefill-only serving compiles the real sparse-MLA kernel on first use.
+        logger.warning(
+            "Skipping DeepSeek V4 mixed sparse-MLA warmup for PCP=%d.",
+            pcp_size,
+        )
+        return
     mixed_warmup_done = _deepseek_v4_sparse_mla_decode_autotune(worker, mixed_tokens)
     if not mixed_warmup_done:
         if _uses_v2_model_runner(runner) and runner.max_num_reqs >= 2:

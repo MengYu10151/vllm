@@ -6,8 +6,6 @@ from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_tp_group,
 )
-
-
 def _gather_prefill_cache_inputs(
     tensors: tuple[torch.Tensor, ...],
     slot_mapping: torch.Tensor,
@@ -26,23 +24,41 @@ def _gather_prefill_cache_inputs(
         pcp_group.all_gather(tensor[num_decode_tokens:].contiguous(), dim=0)
         for tensor in tensors
     )
-    pcp_size = pcp_group.world_size
-    gathered_slot_mapping = slot_mapping[: pcp_size * local_num_tokens]
+    cache_slot_mapping = get_pcp_cache_slot_mapping(
+        slot_mapping,
+        local_num_tokens,
+        num_decode_tokens,
+    )
     if num_decode_tokens == 0:
-        return gathered_prefills, gathered_slot_mapping
+        return gathered_prefills, cache_slot_mapping
 
     cache_inputs = tuple(
         torch.cat((tensor[:num_decode_tokens], gathered_prefill), dim=0)
         for tensor, gathered_prefill in zip(tensors, gathered_prefills)
     )
+    return cache_inputs, cache_slot_mapping
+
+
+def get_pcp_cache_slot_mapping(
+    slot_mapping: torch.Tensor,
+    local_num_tokens: int,
+    num_decode_tokens: int,
+) -> torch.Tensor:
+    """Match a rank-major PCP slot mapping to gathered cache inputs."""
+    pcp_size = get_pcp_group().world_size
+    gathered_slot_mapping = slot_mapping[: pcp_size * local_num_tokens]
+    if num_decode_tokens == 0:
+        return gathered_slot_mapping
+    if num_decode_tokens == local_num_tokens:
+        return gathered_slot_mapping[:num_decode_tokens]
+
     rank_slot_mappings = gathered_slot_mapping.view(pcp_size, local_num_tokens)
-    cache_slot_mapping = torch.cat(
+    return torch.cat(
         (
             rank_slot_mappings[0, :num_decode_tokens],
             rank_slot_mappings[:, num_decode_tokens:].flatten(),
         )
     )
-    return cache_inputs, cache_slot_mapping
 
 
 def maybe_gather_mla_latent_cache_inputs(

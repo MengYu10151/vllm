@@ -42,6 +42,11 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_ma
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
 )
+from vllm.model_executor.offloader import (
+    create_offloader,
+    get_offloader,
+    set_offloader,
+)
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import (
@@ -135,6 +140,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
+        self.offload_config = vllm_config.offload_config
 
         self.device = device
         self.dtype = self.model_config.dtype
@@ -152,6 +158,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.vocab_size = self.model_config.get_vocab_size()
         self.max_model_len = self.model_config.max_model_len
         self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
+        self.max_num_scheduled_tokens = (
+            self.scheduler_config.max_num_scheduled_tokens or self.max_num_tokens
+        )
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.is_encoder_decoder = self.model_config.is_encoder_decoder
 
@@ -232,9 +241,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             vocab_size=self.vocab_size,
             device=self.device,
         )
+        # PCP partitions a globally scheduled batch into rank-local model inputs.
+        # Keep the lightweight global staging tensors large enough for the
+        # scheduler budget while retaining max_num_batched_tokens as the local
+        # model/MoE workspace limit.
+        global_input_buffer_tokens = self.max_num_tokens
+        if self.parallel_config.prefill_context_parallel_size > 1:
+            global_input_buffer_tokens = max(
+                global_input_buffer_tokens, self.max_num_scheduled_tokens
+            )
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
-            max_num_tokens=self.max_num_tokens,
+            max_num_tokens=global_input_buffer_tokens,
             device=self.device,
         )
         if self.use_pp:
@@ -268,6 +286,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Expert parallelism load balancer.
         self.eplb = EPLBController(self.parallel_config, self.device)
+
+        # MRV2 constructs model layers through the same global offloader hooks
+        # as the legacy runner, so initialize them before model loading begins.
+        set_offloader(create_offloader(self.offload_config))
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -384,6 +406,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 dtype=self.model_config.dtype,
                 device=self.device,
             )
+
+        get_offloader().post_init()
 
     def get_model(self) -> nn.Module:
         return self.model
@@ -552,6 +576,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if skip_attn and not is_profile:
             raise ValueError(
                 "skip_attn must only be True for initial memory profiling."
+            )
+
+        # Real PCP batches are partitioned before the model forward, but dummy
+        # runs bypass prepare_inputs() and therefore bypass PCP partitioning.
+        # Profile only the per-rank DualChunkSwap upper bound; otherwise every
+        # PCP rank allocates MoE workspace for the full global scheduler batch.
+        pcp_size = self.parallel_config.prefill_context_parallel_size
+        if pcp_size > 1:
+            global_num_reqs = min(num_tokens, self.max_num_reqs)
+            global_tokens_per_req = [
+                num_tokens // global_num_reqs
+                + (i >= global_num_reqs - num_tokens % global_num_reqs)
+                for i in range(global_num_reqs)
+            ]
+            num_pcp_chunks = 2 * pcp_size
+            num_tokens = sum(
+                min(query_len, 2 * cdiv(query_len, num_pcp_chunks))
+                for query_len in global_tokens_per_req
             )
 
         # Create a dummy scheduler output.
@@ -1323,6 +1365,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if inputs_embeds is not None and not self.model.requires_raw_input_tokens:
                 input_ids = None
 
+        pcp_ep_token_sizes = None
+        if self.pcp_manager is not None:
+            coordinated_sizes = self.pcp_manager.coordinate_dp_ep_token_sizes(
+                input_batch.num_tokens_after_padding
+            )
+            if coordinated_sizes is not None:
+                num_tokens_across_dp, pcp_ep_token_sizes = coordinated_sizes
+
         model_inputs = {
             "input_ids": input_ids,
             "positions": input_batch.positions,
@@ -1377,6 +1427,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_tokens_across_dp=num_tokens_across_dp,
                 batch_descriptor=batch_descriptor,
                 slot_mapping=slot_mappings_by_layer,
+                pcp_ep_token_sizes=pcp_ep_token_sizes,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
             ):

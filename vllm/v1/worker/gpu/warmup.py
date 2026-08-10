@@ -167,7 +167,14 @@ def warmup_kernels(
     # Use decode_query_len + 1 tokens so the prefill batch's per-request query
     # length exceeds decode_query_len, preventing it from being misclassified as
     # a uniform decode batch.
-    prompt_len = decode_query_len + 1
+    pcp_size = max(
+        1,
+        model_runner.vllm_config.parallel_config.prefill_context_parallel_size,
+    )
+    # DualChunkSwap divides each PCP prefill into 2 * PCP chunks. Keep the
+    # synthetic prompt large enough that every PCP rank receives two non-empty
+    # chunks during scheduler-path warmup.
+    prompt_len = max(decode_query_len + 1, 2 * pcp_size)
     prompt_token_ids = list(range(prompt_len))
     # Upper bound on the decode steps built in `decode_steps` below.
     num_decode_steps = 1

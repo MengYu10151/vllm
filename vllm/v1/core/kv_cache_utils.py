@@ -851,6 +851,14 @@ def estimate_max_model_len(
         vllm_config.model_config.max_model_len = original_max_model_len
 
 
+def _allow_underprovisioned_pcp_kv(vllm_config: VllmConfig) -> bool:
+    return (
+        vllm_config.parallel_config.prefill_context_parallel_size > 1
+        and os.getenv("VLLM_PCP_ALLOW_UNDERPROVISIONED_KV", "0").lower()
+        in {"1", "true", "yes", "on"}
+    )
+
+
 def check_enough_kv_cache_memory(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
@@ -868,6 +876,27 @@ def check_enough_kv_cache_memory(
     Raises:
         ValueError: If there is not enough memory available for the KV cache.
     """
+
+    # PCP workers execute only their rank-local token partition, while the
+    # scheduler intentionally keeps global token counts for request accounting
+    # and replicated KV ownership. The generic startup check uses that global
+    # batch limit as a per-request transient upper bound, which can reject a
+    # manually sized cache even when the concrete workload fits. Keep runtime
+    # allocation/admission unchanged and allow experiments to bypass only this
+    # conservative startup guard.
+    if kv_cache_spec and _allow_underprovisioned_pcp_kv(vllm_config):
+        if available_memory <= 0:
+            _check_enough_kv_cache_memory(
+                available_memory,
+                lambda: 1,
+                vllm_config.model_config.max_model_len,
+                lambda _: 0,
+            )
+        logger.warning_once(
+            "Skipping the conservative startup KV capacity check for PCP. "
+            "Runtime KV allocation and admission limits remain enabled."
+        )
+        return
 
     # No need to check for available memory if the kv_cache_spec is empty
     if kv_cache_spec:
@@ -2162,16 +2191,26 @@ def get_kv_cache_configs(
             vllm_config, projected_groups_per_worker, available_memory
         )
 
-    # Check if the available memory is enough per worker.
-    for groups, avail_mem in zip(projected_groups_per_worker, available_memory):
-        if not groups:
-            continue
-        _check_enough_kv_cache_memory(
-            avail_mem,
-            partial(_max_memory_usage_bytes_from_groups, vllm_config, groups),
-            vllm_config.model_config.max_model_len,
-            partial(_estimate_max_model_len_from_groups, vllm_config, groups),
+    # Check if the available memory is enough per worker. Experimental PCP
+    # configurations may opt out of this conservative global-batch estimate;
+    # runtime KV allocation and admission remain unchanged.
+    if _allow_underprovisioned_pcp_kv(vllm_config):
+        if any(memory <= 0 for memory in available_memory):
+            raise ValueError("No available memory for the cache blocks.")
+        logger.warning_once(
+            "Skipping the conservative multi-worker startup KV capacity check "
+            "for PCP. Runtime KV allocation and admission limits remain enabled."
         )
+    else:
+        for groups, avail_mem in zip(projected_groups_per_worker, available_memory):
+            if not groups:
+                continue
+            _check_enough_kv_cache_memory(
+                avail_mem,
+                partial(_max_memory_usage_bytes_from_groups, vllm_config, groups),
+                vllm_config.model_config.max_model_len,
+                partial(_estimate_max_model_len_from_groups, vllm_config, groups),
+            )
 
     kv_cache_configs: list[KVCacheConfig] = []
     for projected_groups, kv_cache_spec_one_worker, available_memory_one_worker in zip(

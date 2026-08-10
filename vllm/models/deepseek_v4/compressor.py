@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 
 import torch
@@ -9,6 +11,10 @@ from torch import nn
 
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.attention.pcp import (
+    _gather_prefill_cache_inputs,
+    get_pcp_cache_slot_mapping,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
@@ -63,6 +69,10 @@ class CompressorBackend(AttentionBackend):
     def get_name() -> str:
         return "CompressorBackend"
 
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
+
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
         return [MultipleOf(1)]
@@ -114,6 +124,9 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         assert isinstance(self.kv_cache_spec, SlidingWindowMLASpec | MLAAttentionSpec)
         mla_spec = cast(SlidingWindowMLASpec | MLAAttentionSpec, self.kv_cache_spec)
         self.block_size = mla_spec.block_size
+        self.use_pcp = (
+            self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+        )
 
         self.token_to_req_indices = torch.zeros(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
@@ -130,8 +143,8 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         token_to_req_indices = common_attn_metadata.token_to_req_indices(
             self.token_to_req_indices
         )
-        num_decode_tokens = None
-        if _prefer_two_stage_compressor():
+        num_decode_tokens = 0
+        if self.use_pcp or _prefer_two_stage_compressor():
             _, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common_attn_metadata, decode_threshold=1
             )
@@ -228,6 +241,7 @@ class DeepseekCompressor(nn.Module):
         use_fp4_cache: bool = False,
     ):
         super().__init__()
+        self.vllm_config = vllm_config
         self.compress_ratio = compress_ratio
         self.hidden_size = hidden_size
         self.head_dim = head_dim
@@ -346,9 +360,58 @@ class DeepseekCompressor(nn.Module):
         )
         token_to_req_indices = state_metadata.token_to_req_indices
         slot_mapping = state_metadata.slot_mapping
-        num_actual = slot_mapping.shape[0]
         block_table = state_metadata.block_table
         block_size = state_metadata.block_size
+        pcp_world_size = (
+            self.vllm_config.parallel_config.prefill_context_parallel_size
+        )
+        local_num_tokens = kv.shape[0]
+
+        if pcp_world_size > 1:
+            assert token_to_req_indices is not None
+            assert state_metadata.num_decode_tokens is not None
+            if token_to_req_indices.shape[0] < local_num_tokens:
+                padded_req_indices = torch.zeros(
+                    local_num_tokens,
+                    dtype=token_to_req_indices.dtype,
+                    device=token_to_req_indices.device,
+                )
+                padded_req_indices[: token_to_req_indices.shape[0]].copy_(
+                    token_to_req_indices
+                )
+                token_to_req_indices = padded_req_indices
+            else:
+                token_to_req_indices = token_to_req_indices[:local_num_tokens]
+
+            comm_dtype_name = os.getenv(
+                "DSV4_PCP_COMPRESSOR_COMM_DTYPE", "fp32"
+            ).lower()
+            if comm_dtype_name not in {"fp32", "bf16"}:
+                raise ValueError(
+                    "DSV4_PCP_COMPRESSOR_COMM_DTYPE must be fp32 or bf16, "
+                    f"got {comm_dtype_name!r}"
+                )
+            state_for_comm = torch.cat((kv, score), dim=-1)
+            if comm_dtype_name == "bf16":
+                state_for_comm = state_for_comm.to(torch.bfloat16)
+            metadata_for_comm = torch.stack(
+                (positions, token_to_req_indices.to(torch.int64)), dim=-1
+            )
+            cache_inputs, slot_mapping = _gather_prefill_cache_inputs(
+                (state_for_comm, metadata_for_comm),
+                slot_mapping,
+                state_metadata.num_decode_tokens,
+            )
+            gathered_state, gathered_metadata = cache_inputs
+            if gathered_state.dtype != torch.float32:
+                gathered_state = gathered_state.float()
+            kv, score = gathered_state.split(
+                [self.coff * self.head_dim, self.coff * self.head_dim], dim=-1
+            )
+            positions = gathered_metadata[:, 0].contiguous()
+            token_to_req_indices = gathered_metadata[:, 1].to(torch.int32)
+
+        num_actual = slot_mapping.shape[0]
 
         # [num_blocks, block_size, kv_dim+score_dim], where kv_dim == score_dim
         state_cache = self.state_cache.kv_cache
@@ -398,6 +461,14 @@ class DeepseekCompressor(nn.Module):
         # - position used: (positions // compress_ratio) * compress_ratio
         cos_sin_cache = rotary_emb.cos_sin_cache
         k_cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+        if pcp_world_size > 1:
+            k_cache_metadata = SimpleNamespace(
+                slot_mapping=get_pcp_cache_slot_mapping(
+                    k_cache_metadata.slot_mapping,
+                    local_num_tokens,
+                    state_metadata.num_decode_tokens,
+                )
+            )
         k_cache_layer = self._static_forward_context[self.k_cache_prefix]
         kv_cache = k_cache_layer.kv_cache
 

@@ -38,9 +38,13 @@ from vllm.config import (
     VllmConfig,
     get_current_vllm_config,
 )
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_pcp_group,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.pcp import _gather_prefill_cache_inputs
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -187,6 +191,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         quant_config = vllm_config.quant_config
         cache_config = vllm_config.cache_config
         tp_size = get_tensor_model_parallel_world_size()
+        self.pcp_world_size = (
+            vllm_config.parallel_config.prefill_context_parallel_size
+        )
+        self.use_pcp = self.pcp_world_size > 1
+        self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
         layer_id = extract_layer_index(prefix)
 
         self.prefix = prefix  # Alias for compatibility with compressor
@@ -465,6 +474,25 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
 
+        # PCP cache replication uses collectives in all three paths. Keep them
+        # on one stream and in one deterministic order across ranks.
+        if self.use_pcp:
+            q = self.wq_b(qr).view(-1, self.n_local_heads, self.head_dim)
+            q = self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+            if self.indexer is not None:
+                self.indexer(
+                    hidden_states,
+                    qr,
+                    indexer_kv_score,
+                    indexer_weights,
+                    positions,
+                    self.indexer_rotary_emb,
+                )
+            if self.compressor is not None:
+                self.compressor(kv_score, positions, self.rotary_emb)
+            self.forward_mqa(q, kv, positions, out)
+            return
+
         # wq_b + kv_insert (+ MLA compressor when an indexer is present) ride
         # on the default stream so q stays on its consumer stream (forward_mqa
         # downstream reads q on default). Indexer/compressor go on aux for
@@ -563,6 +591,23 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         assert positions.dtype == torch.int64
         cos_sin_cache = self.rotary_emb.cos_sin_cache
         cache_dtype = swa_kv_cache.dtype
+        local_num_tokens = q.shape[0]
+        pcp_cache_inputs: tuple[torch.Tensor, ...] | None = None
+        pcp_cache_slot_mapping: torch.Tensor | None = None
+        if self.use_pcp:
+            rank_slot_mappings = swa_metadata.slot_mapping.view(
+                self.pcp_world_size, local_num_tokens
+            )
+            cache_slot_mapping = rank_slot_mappings[self.pcp_rank]
+            pcp_cache_inputs, pcp_cache_slot_mapping = (
+                _gather_prefill_cache_inputs(
+                    (kv, positions.view(local_num_tokens, 1)),
+                    swa_metadata.slot_mapping,
+                    swa_metadata.num_decode_tokens,
+                )
+            )
+        else:
+            cache_slot_mapping = swa_metadata.slot_mapping
 
         # kv is unchanged; attention reads kv solely via swa_kv_cache.
         if cache_dtype == torch.uint8:
@@ -572,17 +617,29 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             #            the padded q tensor.
             #   KV side: GPT-J RoPE + UE8M0 FP8 quant + paged cache insert.
             swa_kv_cache_2d = swa_kv_cache.view(swa_kv_cache.shape[0], -1)
-            return torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+            q = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
                 q,
                 kv,
                 swa_kv_cache_2d,
-                swa_metadata.slot_mapping,
+                cache_slot_mapping,
                 positions,
                 cos_sin_cache,
                 self.padded_heads,
                 self.eps,
                 swa_metadata.block_size,
             )
+            if pcp_cache_inputs is not None:
+                assert pcp_cache_slot_mapping is not None
+                cache_kv, cache_positions = pcp_cache_inputs
+                self._insert_pcp_fp8_ds_mla_kv(
+                    cache_kv,
+                    cache_positions.view(-1),
+                    swa_kv_cache_2d,
+                    pcp_cache_slot_mapping,
+                    cos_sin_cache,
+                    swa_metadata.block_size,
+                )
+            return q
 
         # Plain-row path: the [num_blocks, block_size, 512] cache stores the KV
         # row in its element dtype (no Q padding). bf16 rewrites q in place;
@@ -595,13 +652,27 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 q,
                 kv,
                 swa_kv_cache_3d,
-                swa_metadata.slot_mapping,
+                cache_slot_mapping,
                 positions,
                 cos_sin_cache,
                 self.eps,
                 block_size,
             )
-            return q
+            if pcp_cache_inputs is not None:
+                assert pcp_cache_slot_mapping is not None
+                cache_kv, cache_positions = pcp_cache_inputs
+                empty_q = q.new_empty((cache_kv.shape[0], 0, self.head_dim))
+                torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert(
+                    empty_q,
+                    cache_kv,
+                    swa_kv_cache_3d,
+                    pcp_cache_slot_mapping,
+                    cache_positions.view(-1),
+                    cos_sin_cache,
+                    self.eps,
+                    block_size,
+                )
+            return self._select_local_pcp_q(q, local_num_tokens, swa_metadata)
 
         # per-tensor fp8 (torch.float8_e4m3fn)
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
@@ -610,7 +681,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             kv,
             q_fp8,
             swa_kv_cache_3d,
-            swa_metadata.slot_mapping,
+            cache_slot_mapping,
             positions,
             cos_sin_cache,
             self._flashinfer_fp8_kv_scale,
@@ -618,7 +689,95 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             self.eps,
             block_size,
         )
-        return q_fp8
+        if pcp_cache_inputs is not None:
+            assert pcp_cache_slot_mapping is not None
+            cache_kv, cache_positions = pcp_cache_inputs
+            empty_q = q.new_empty((cache_kv.shape[0], 0, self.head_dim))
+            empty_q_fp8 = torch.empty_like(empty_q, dtype=torch.float8_e4m3fn)
+            torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
+                empty_q,
+                cache_kv,
+                empty_q_fp8,
+                swa_kv_cache_3d,
+                pcp_cache_slot_mapping,
+                cache_positions.view(-1),
+                cos_sin_cache,
+                self._flashinfer_fp8_kv_scale,
+                self._flashinfer_fp8_q_scale_inv,
+                self.eps,
+                block_size,
+            )
+        return self._select_local_pcp_q(q_fp8, local_num_tokens, swa_metadata)
+
+    def _insert_pcp_fp8_ds_mla_kv(
+        self,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        block_size: int,
+    ) -> None:
+        """RoPE, quantize, and insert gathered PCP KV without gathering Q."""
+        from vllm.models.deepseek_v4.common.ops.cache_utils import (
+            quantize_and_insert_k_cache,
+        )
+        from vllm.models.deepseek_v4.xpu.xpu_qnorm_rope_kv_fp8_insert import (
+            HALF_ROPE,
+            HEAD_DIM,
+            NOPE_DIM,
+            ROPE_DIM,
+            _xpu_qnorm_rope_kernel,
+        )
+
+        num_tokens = kv.shape[0]
+        kv_roped = torch.empty_like(kv)
+        empty_q = kv.new_empty((num_tokens, 0, HEAD_DIM))
+        _xpu_qnorm_rope_kernel[(num_tokens, 1)](
+            empty_q,
+            kv,
+            kv_roped,
+            positions,
+            cos_sin_cache,
+            self.eps,
+            num_tokens,
+            num_heads=0,
+            HEAD_DIM=HEAD_DIM,
+            ROPE_DIM=ROPE_DIM,
+            NOPE_DIM=NOPE_DIM,
+            HALF_ROPE=HALF_ROPE,
+        )
+        quantize_and_insert_k_cache(
+            kv_roped,
+            kv_cache,
+            slot_mapping,
+            block_size=block_size,
+        )
+
+    def _select_local_pcp_q(
+        self,
+        q: torch.Tensor,
+        local_num_tokens: int,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+    ) -> torch.Tensor:
+        if not self.use_pcp:
+            return q
+        if q.shape[0] == local_num_tokens:
+            return q
+
+        num_decode_tokens = swa_metadata.num_decode_tokens
+        if num_decode_tokens == local_num_tokens:
+            return q[:local_num_tokens]
+        local_num_prefill_tokens = local_num_tokens - num_decode_tokens
+        prefill_start = (
+            num_decode_tokens + self.pcp_rank * local_num_prefill_tokens
+        )
+        local_prefill_q = q[
+            prefill_start : prefill_start + local_num_prefill_tokens
+        ]
+        if num_decode_tokens == 0:
+            return local_prefill_q
+        return torch.cat((q[:num_decode_tokens], local_prefill_q), dim=0)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.backend_cls
@@ -702,6 +861,9 @@ class DeepseekV4Indexer(nn.Module):
     ):
         super().__init__()
         self.vllm_config = vllm_config
+        self.use_pcp = (
+            vllm_config.parallel_config.prefill_context_parallel_size > 1
+        )
         self.config = config
         self.quant_config = quant_config
         # self.indexer_cfg = config.attn_module_list_cfg[0]["attn_index"]
@@ -843,6 +1005,11 @@ class DeepseekV4Indexer(nn.Module):
                 self.n_head**-0.5,
                 use_fp4=self.use_fp4_kv,
             )
+
+        if self.use_pcp:
+            q_quant, weights = wq_b_and_q_quant()
+            compressor(compressed_kv_score, positions, rotary_emb)
+            return self.indexer_op(hidden_states, q_quant, None, weights)
 
         # compressor returns None and writes K to the indexer KV cache; the
         # join orders that write before indexer_op (skip_k_cache_insert=True).

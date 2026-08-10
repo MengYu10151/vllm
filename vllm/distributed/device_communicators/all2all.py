@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -9,7 +10,12 @@ import torch.distributed as dist
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config
-from vllm.distributed import get_dp_group, get_ep_group, get_pcp_group
+from vllm.distributed import (
+    get_dp_group,
+    get_ep_group,
+    get_pcp_group,
+    get_world_group,
+)
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -49,15 +55,84 @@ class AgRsAll2AllManager(All2AllManagerBase):
 
     def __init__(self, cpu_group, tcp_store_group=None):
         super().__init__(cpu_group, tcp_store_group)
+        self._pcp_ep_local_size: torch.Tensor | None = None
+        self._pcp_trace_enabled = os.getenv("DSV4_PCP_TRACE", "0").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self._pcp_trace_seq = 0
+
+    def _next_trace_seq(self) -> int:
+        self._pcp_trace_seq += 1
+        return self._pcp_trace_seq
+
+    def _trace(
+        self,
+        seq: int,
+        op: str,
+        phase: str,
+        comm_group: Any,
+        shape: tuple[int, ...],
+        *,
+        sizes: list[int] | None = None,
+        is_sequence_parallel: bool,
+    ) -> None:
+        if not self._pcp_trace_enabled or seq > 24:
+            return
+        pcp_group = get_pcp_group()
+        dp_group = get_dp_group()
+        logger.warning(
+            "[DSV4_PCP_TRACE] seq=%d op=%s phase=%s ep_rank=%d/%d "
+            "pcp_rank=%d/%d dp_rank=%d/%d sequence_parallel=%s "
+            "shape=%s sizes=%s",
+            seq,
+            op,
+            phase,
+            comm_group.rank_in_group,
+            comm_group.world_size,
+            pcp_group.rank_in_group,
+            pcp_group.world_size,
+            dp_group.rank_in_group,
+            dp_group.world_size,
+            is_sequence_parallel,
+            shape,
+            sizes,
+        )
 
     def _get_comm_group(self, is_sequence_parallel: bool) -> Any:
         if is_sequence_parallel:
+            return get_ep_group()
+        if self.dp_world_size > 1 and get_pcp_group().world_size > 1:
             return get_ep_group()
         if self.dp_world_size > 1:
             return get_dp_group()
         return get_pcp_group()
 
     def _get_sizes(self, num_local_tokens: int, comm_group: Any) -> list[int]:
+        if self.dp_world_size > 1 and get_pcp_group().world_size > 1:
+            forward_context = get_forward_context()
+            pcp_ep_sizes = forward_context.additional_kwargs.get(
+                "pcp_ep_token_sizes"
+            )
+            if pcp_ep_sizes is None:
+                if self._pcp_ep_local_size is None:
+                    self._pcp_ep_local_size = torch.empty(
+                        1,
+                        dtype=torch.int32,
+                        device=torch.device("cuda", torch.cuda.current_device()),
+                    )
+                self._pcp_ep_local_size.fill_(num_local_tokens)
+                gathered_sizes = comm_group.all_gather(
+                    self._pcp_ep_local_size, dim=0
+                )
+                pcp_ep_sizes = gathered_sizes.to(device="cpu").tolist()
+                forward_context.additional_kwargs["pcp_ep_token_sizes"] = (
+                    pcp_ep_sizes
+                )
+            assert len(pcp_ep_sizes) == comm_group.world_size
+            return pcp_ep_sizes
         if self.dp_world_size == 1:
             return [num_local_tokens] * comm_group.world_size
 
@@ -81,17 +156,58 @@ class AgRsAll2AllManager(All2AllManagerBase):
         Gather hidden_states and router_logits from all dp ranks.
         """
         dist_group = self._get_comm_group(is_sequence_parallel)
+        trace_seq = self._next_trace_seq()
+        self._trace(
+            trace_seq,
+            "dispatch_router_logits",
+            "sizes_begin",
+            dist_group,
+            tuple(hidden_states.shape),
+            is_sequence_parallel=is_sequence_parallel,
+        )
         sizes = self._get_sizes(hidden_states.shape[0], dist_group)
-        assert sizes[dist_group.rank_in_group] == hidden_states.shape[0]
+        self._trace(
+            trace_seq,
+            "dispatch_router_logits",
+            "sizes_end",
+            dist_group,
+            tuple(hidden_states.shape),
+            sizes=sizes,
+            is_sequence_parallel=is_sequence_parallel,
+        )
+        assert sizes[dist_group.rank_in_group] == hidden_states.shape[0], (
+            "AG/RS router dispatch token-size mismatch: "
+            f"ep_rank={dist_group.rank_in_group}/{dist_group.world_size}, "
+            f"shape={tuple(hidden_states.shape)}, sizes={sizes}, "
+            f"sequence_parallel={is_sequence_parallel}"
+        )
 
         tensors_to_gather = [hidden_states, router_logits]
         if extra_tensors is not None:
             tensors_to_gather.extend(extra_tensors)
 
+        self._trace(
+            trace_seq,
+            "dispatch_router_logits",
+            "all_gatherv_begin",
+            dist_group,
+            tuple(hidden_states.shape),
+            sizes=sizes,
+            is_sequence_parallel=is_sequence_parallel,
+        )
         gathered_tensors = dist_group.all_gatherv(
             tensors_to_gather,
             dim=0,
             sizes=sizes,
+        )
+        self._trace(
+            trace_seq,
+            "dispatch_router_logits",
+            "all_gatherv_end",
+            dist_group,
+            tuple(gathered_tensors[0].shape),
+            sizes=sizes,
+            is_sequence_parallel=is_sequence_parallel,
         )
 
         if extra_tensors is not None:
@@ -113,17 +229,58 @@ class AgRsAll2AllManager(All2AllManagerBase):
         Gather hidden_states and router_logits from all dp ranks.
         """
         dist_group = self._get_comm_group(is_sequence_parallel)
+        trace_seq = self._next_trace_seq()
+        self._trace(
+            trace_seq,
+            "dispatch",
+            "sizes_begin",
+            dist_group,
+            tuple(hidden_states.shape),
+            is_sequence_parallel=is_sequence_parallel,
+        )
         sizes = self._get_sizes(hidden_states.shape[0], dist_group)
-        assert sizes[dist_group.rank_in_group] == hidden_states.shape[0]
+        self._trace(
+            trace_seq,
+            "dispatch",
+            "sizes_end",
+            dist_group,
+            tuple(hidden_states.shape),
+            sizes=sizes,
+            is_sequence_parallel=is_sequence_parallel,
+        )
+        assert sizes[dist_group.rank_in_group] == hidden_states.shape[0], (
+            "AG/RS dispatch token-size mismatch: "
+            f"ep_rank={dist_group.rank_in_group}/{dist_group.world_size}, "
+            f"shape={tuple(hidden_states.shape)}, sizes={sizes}, "
+            f"sequence_parallel={is_sequence_parallel}"
+        )
 
         tensors_to_gather = [hidden_states, topk_weights, topk_ids]
         if extra_tensors is not None:
             tensors_to_gather.extend(extra_tensors)
 
+        self._trace(
+            trace_seq,
+            "dispatch",
+            "all_gatherv_begin",
+            dist_group,
+            tuple(hidden_states.shape),
+            sizes=sizes,
+            is_sequence_parallel=is_sequence_parallel,
+        )
         gathered_tensors = dist_group.all_gatherv(
             tensors_to_gather,
             dim=0,
             sizes=sizes,
+        )
+        self._trace(
+            trace_seq,
+            "dispatch",
+            "all_gatherv_end",
+            dist_group,
+            tuple(gathered_tensors[0].shape),
+            sizes=sizes,
+            is_sequence_parallel=is_sequence_parallel,
         )
 
         hidden_states = gathered_tensors[0]
@@ -142,11 +299,38 @@ class AgRsAll2AllManager(All2AllManagerBase):
         Reduce-scatter hidden_states across all dp ranks.
         """
         dist_group = self._get_comm_group(is_sequence_parallel)
+        trace_seq = self._next_trace_seq()
+        self._trace(
+            trace_seq,
+            "combine",
+            "sizes_begin",
+            dist_group,
+            tuple(hidden_states.shape),
+            is_sequence_parallel=is_sequence_parallel,
+        )
         sizes = self._get_sizes(
             hidden_states.shape[0] // dist_group.world_size,
             dist_group,
         )
+        self._trace(
+            trace_seq,
+            "combine",
+            "reduce_scatterv_begin",
+            dist_group,
+            tuple(hidden_states.shape),
+            sizes=sizes,
+            is_sequence_parallel=is_sequence_parallel,
+        )
         hidden_states = dist_group.reduce_scatterv(hidden_states, dim=0, sizes=sizes)
+        self._trace(
+            trace_seq,
+            "combine",
+            "reduce_scatterv_end",
+            dist_group,
+            tuple(hidden_states.shape),
+            sizes=sizes,
+            is_sequence_parallel=is_sequence_parallel,
+        )
         return hidden_states
 
     def destroy(self):
@@ -1040,28 +1224,56 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
             explicitly_destroy=True,
         )
 
-    def _check_gin_support(self, group) -> None:
+    def _resolve_gin_group(self, group):
         from vllm.utils.nccl import query_nccl_gin_type
 
-        # ProcessGroupNCCL creates communicators lazily. Initialize this exact
-        # group before querying so a null comm pointer is not mistaken for
-        # missing GIN support.
-        probe = torch.zeros(1, device="cuda")
-        torch.distributed.all_reduce(probe, group=group)
+        if os.getenv("EP_DISABLE_GIN", "0").lower() in ("1", "true", "yes", "on"):
+            # DeepEP's PCIe-only topology supports a regular NCCL fallback when
+            # the communicator does not expose GIN. Initialize this exact group
+            # before handing it to ElasticBuffer.
+            probe = torch.zeros(1, device="cuda")
+            torch.distributed.all_reduce(probe, group=group)
+            logger.warning_once(
+                "DeepEP v2 is using the non-GIN NCCL fallback because "
+                "EP_DISABLE_GIN=1."
+            )
+            return group
 
-        gin_type = query_nccl_gin_type(group)
-        if gin_type is None:
-            raise RuntimeError(
-                "DeepEPv2 communicator properties query failed; "
-                "networking capability could not be determined."
-            )
-        if gin_type == 0:
-            raise RuntimeError(
-                "DeepEPv2 requires NCCL GIN (GPU-Initiated Networking). "
-                "This usually means IBGDA-capable InfiniBand NICs or drivers "
-                "are not available. See tools/ep_kernels/README.md for "
-                "requirements."
-            )
+        candidates = [("ep", group)]
+        ep_group = get_ep_group()
+        world_group = get_world_group()
+        if ep_group.ranks == world_group.ranks:
+            candidates.append(("vllm_world", world_group.device_group))
+            candidates.append(("torch_world", torch.distributed.group.WORLD))
+
+        seen: set[int] = set()
+        observed: list[str] = []
+        for name, candidate in candidates:
+            candidate_id = id(candidate)
+            if candidate_id in seen:
+                continue
+            seen.add(candidate_id)
+
+            # ProcessGroupNCCL creates communicators lazily. Initialize each
+            # exact candidate before querying its communicator properties.
+            probe = torch.zeros(1, device="cuda")
+            torch.distributed.all_reduce(probe, group=candidate)
+            gin_type = query_nccl_gin_type(candidate)
+            observed.append(f"{name}={gin_type}")
+            if gin_type is not None and gin_type != 0:
+                if candidate is not group:
+                    logger.warning_once(
+                        "DeepEP v2 selected the %s communicator because the "
+                        "EP subgroup is not GIN-capable (%s).",
+                        name,
+                        ", ".join(observed),
+                    )
+                return candidate
+
+        raise RuntimeError(
+            "DeepEPv2 requires a GIN-capable NCCL communicator; observed "
+            + ", ".join(observed)
+        )
 
     def get_handle(self, kwargs):
         import deep_ep  # type: ignore[import-not-found]
@@ -1069,7 +1281,8 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
         num_experts = kwargs.pop("num_experts", 256)
         buffer_kwargs = self._make_all2all_kwargs(**kwargs)
         if not self._gin_checked:
-            self._check_gin_support(buffer_kwargs["group"])
+            self._device_group = self._resolve_gin_group(buffer_kwargs["group"])
+            buffer_kwargs["group"] = self._device_group
             self._gin_checked = True
         logger.debug("DeepEP v2 all2all args %s", buffer_kwargs)
         handle: deep_ep.ElasticBuffer = self.handle_cache.get_or_create(

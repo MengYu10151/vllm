@@ -485,6 +485,16 @@ class KVCacheManager:
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             if required_blocks > self.block_pool.get_num_free_blocks():
+                logger.warning_once(
+                    "KV full-sequence admission rejected request %s: "
+                    "required_blocks=%d free_blocks=%d full_num_tokens=%d "
+                    "computed_tokens=%d",
+                    request.request_id,
+                    required_blocks,
+                    self.block_pool.get_num_free_blocks(),
+                    full_num_tokens,
+                    total_computed_tokens,
+                )
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -524,6 +534,21 @@ class KVCacheManager:
         required_blocks = num_blocks_to_allocate + watermark_blocks
         if required_blocks > available_blocks:
             # Cannot allocate new blocks
+            logger.warning_once(
+                "KV chunk admission rejected request %s: required_blocks=%d "
+                "available_blocks=%d free_blocks=%d reserved_blocks=%d "
+                "watermark_blocks=%d scheduled_tokens=%d computed_tokens=%d "
+                "tokens_need_slot=%d",
+                request.request_id,
+                required_blocks,
+                available_blocks,
+                self.block_pool.get_num_free_blocks(),
+                reserved_blocks,
+                watermark_blocks,
+                num_new_tokens,
+                total_computed_tokens,
+                num_tokens_need_slot,
+            )
             return None
 
         if (

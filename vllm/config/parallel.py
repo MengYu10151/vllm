@@ -525,7 +525,15 @@ class ParallelConfig:
         pcp = self.prefill_context_parallel_size
         dcp = self.decode_context_parallel_size
         if pcp > 1 and self.data_parallel_size > 1:
-            raise ValueError("PCP does not support data parallelism yet.")
+            # The rank layout and PCP/DP worker mapping both include the TP
+            # axis. Keep the unsupported pipeline/decode combinations gated,
+            # but allow TP to shard dense weights alongside PCP and DP.
+            if self.pipeline_parallel_size != 1 or dcp != 1:
+                raise ValueError(
+                    "PCP with data parallelism currently requires PP=1 and DCP=1; "
+                    f"got TP={tp}, PP={self.pipeline_parallel_size}, "
+                    f"PCP={pcp}, DCP={dcp}, DP={self.data_parallel_size}."
+                )
         if pcp == 1:
             # DCP reuses the TP ranks when PCP is disabled.
             if tp % dcp != 0:

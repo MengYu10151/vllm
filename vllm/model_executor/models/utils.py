@@ -819,11 +819,25 @@ def make_layers(
         num_hidden_layers, get_pp_group().rank_in_group, get_pp_group().world_size
     )
 
+    def create_layers():
+        for idx in range(start_layer, end_layer):
+            try:
+                yield layer_fn(prefix=f"{prefix}.{idx}")
+            except torch.OutOfMemoryError:
+                logger.error(
+                    "CUDA OOM while constructing layer %d/%d for %s "
+                    "(allocated=%.2f GiB, reserved=%.2f GiB)",
+                    idx,
+                    num_hidden_layers,
+                    prefix,
+                    torch.cuda.memory_allocated() / (1024**3),
+                    torch.cuda.memory_reserved() / (1024**3),
+                )
+                raise
+
     modules = torch.nn.ModuleList(
         [PPMissingLayer() for _ in range(start_layer)]
-        + get_offloader().wrap_modules(
-            layer_fn(prefix=f"{prefix}.{idx}") for idx in range(start_layer, end_layer)
-        )
+        + get_offloader().wrap_modules(create_layers())
         + [PPMissingLayer() for _ in range(end_layer, num_hidden_layers)]
     )
 

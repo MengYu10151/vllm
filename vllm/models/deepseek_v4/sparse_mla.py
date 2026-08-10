@@ -9,6 +9,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
+from vllm.distributed import get_pcp_group
 from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
@@ -48,6 +49,10 @@ class DeepseekV4FlashMLABackend(AttentionBackend):
         "fp8_ds_mla",
         "fp8",  # alias for fp8_ds_mla
     ]
+
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
 
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
@@ -149,6 +154,9 @@ class DeepseekV4FlashMLAMetadataBuilder(
         # supports_spec_as_decode=True) as decodes; longer queries go to prefill.
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.topk_tokens = self.model_config.hf_config.index_topk
+        self.pcp_world_size = (
+            vllm_config.parallel_config.prefill_context_parallel_size
+        )
 
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.req_id_per_token_buffer = torch.empty(
@@ -205,6 +213,9 @@ class DeepseekV4FlashMLAMetadataBuilder(
 
         slot_mapping = cm.slot_mapping
         if self.compress_ratio > 1:
+            padded_num_tokens = cm.num_actual_tokens
+            if self.pcp_world_size > 1:
+                padded_num_tokens = slot_mapping.shape[0] // self.pcp_world_size
             slot_mapping = get_compressed_slot_mapping(
                 cm.num_actual_tokens,
                 cm.query_start_loc,
@@ -214,6 +225,11 @@ class DeepseekV4FlashMLAMetadataBuilder(
                 self.compress_ratio,
                 out=self.compressed_slot_mapping_buffer,
             )
+            if self.pcp_world_size > 1:
+                slot_mapping = self.compressed_slot_mapping_buffer[
+                    :padded_num_tokens
+                ]
+                slot_mapping = get_pcp_group().all_gather(slot_mapping, dim=0)
 
         c128a_fields: dict[str, torch.Tensor | None] = {}
         if self.compress_ratio == 128:
