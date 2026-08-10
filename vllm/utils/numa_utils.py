@@ -237,11 +237,12 @@ def _get_gpu_index(
             if dp_local_rank is None:
                 dp_local_rank = parallel_config.data_parallel_index
 
-        tp_pp_world_size = (
+        tp_pp_pcp_world_size = (
             parallel_config.pipeline_parallel_size
             * parallel_config.tensor_parallel_size
+            * parallel_config.prefill_context_parallel_size
         )
-        return local_rank + dp_local_rank * tp_pp_world_size
+        return local_rank + dp_local_rank * tp_pp_pcp_world_size
 
     return local_rank
 
@@ -389,12 +390,13 @@ def _get_enginecore_numa_nodes(
             if dp_local_rank is None:
                 dp_local_rank = parallel_config.data_parallel_index
 
-        tp_pp_world_size = (
+        tp_pp_pcp_world_size = (
             parallel_config.pipeline_parallel_size
             * parallel_config.tensor_parallel_size
+            * parallel_config.prefill_context_parallel_size
         )
-        shard_start = dp_local_rank * tp_pp_world_size
-        shard_end = min(shard_start + tp_pp_world_size, len(numa_nodes))
+        shard_start = dp_local_rank * tp_pp_pcp_world_size
+        shard_end = min(shard_start + tp_pp_pcp_world_size, len(numa_nodes))
         shard_indices: range | tuple[int, ...] = range(shard_start, shard_end)
     else:
         shard_indices = range(len(numa_nodes))

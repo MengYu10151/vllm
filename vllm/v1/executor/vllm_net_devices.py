@@ -198,7 +198,7 @@ def _dp_adjusted_local_rank(tp_local_rank: int, vllm_config: VllmConfig) -> int:
     MP-backend path), the worker sees *all* GPUs on the node and selects
     its device via ``torch.accelerator.set_device_index()`` using::
 
-        dp_local_rank * tp_pp_world_size + tp_local_rank
+        dp_local_rank * tp_pp_pcp_world_size + worker_local_rank
 
     This mirrors the adjustment in ``Worker.init_device()`` so we resolve
     the correct GPU PCI address *before* the CUDA device is initialised.
@@ -212,8 +212,12 @@ def _dp_adjusted_local_rank(tp_local_rank: int, vllm_config: VllmConfig) -> int:
         dp_local_rank = pc.data_parallel_rank_local
         if dp_local_rank is None:
             dp_local_rank = pc.data_parallel_index
-        tp_pp_world_size = pc.pipeline_parallel_size * pc.tensor_parallel_size
-        return dp_local_rank * tp_pp_world_size + tp_local_rank
+        tp_pp_pcp_world_size = (
+            pc.pipeline_parallel_size
+            * pc.tensor_parallel_size
+            * pc.prefill_context_parallel_size
+        )
+        return dp_local_rank * tp_pp_pcp_world_size + tp_local_rank
     return tp_local_rank
 
 

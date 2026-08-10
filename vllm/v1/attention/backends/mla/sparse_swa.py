@@ -6,6 +6,7 @@ from typing import ClassVar, cast
 import torch
 
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.distributed import get_pcp_group
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.warmup.jit_warmup import (
     VllmJitKernel,
@@ -108,6 +109,10 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
 
 
 class DeepseekSparseSWABackend(AttentionBackend):
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
+
     @staticmethod
     def get_name() -> str:
         return "DEEPSEEK_SPARSE_SWA"
@@ -412,6 +417,9 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         self.max_num_batched_tokens = (
             self.vllm_config.scheduler_config.max_num_batched_tokens
         )
+        self.pcp_world_size = (
+            self.vllm_config.parallel_config.prefill_context_parallel_size
+        )
 
         # Handle MTP: adjust decode_threshold like the indexer does
         spec_config = self.vllm_config.speculative_config
@@ -526,8 +534,15 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             self.token_to_req_indices
         )
 
-        is_valid_token = self.is_valid_token[: slot_mapping.shape[0]]
-        is_valid_token.copy_(slot_mapping >= 0)
+        local_num_tokens = common_attn_metadata.num_actual_tokens
+        is_valid_token = self.is_valid_token[:local_num_tokens]
+        if self.pcp_world_size > 1:
+            pcp_rank = get_pcp_group().rank_in_group
+            local_slots = slot_mapping.view(self.pcp_world_size, -1)[pcp_rank]
+            is_valid_token.copy_(local_slots[:local_num_tokens] >= 0)
+            is_valid_token[:num_decode_tokens].fill_(True)
+        else:
+            is_valid_token.copy_(slot_mapping[:local_num_tokens] >= 0)
 
         non_causal = not common_attn_metadata.causal
         decode_swa_indices = self.decode_swa_indices

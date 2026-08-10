@@ -266,6 +266,7 @@ def set_forward_context(
     batch_descriptor: BatchDescriptor | None = None,
     ubatch_slices: UBatchSlices | None = None,
     slot_mapping: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None = None,
+    pcp_ep_token_sizes: list[int] | None = None,
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
 ):
@@ -325,6 +326,8 @@ def set_forward_context(
         batch_descriptor=batch_descriptor,
         ubatch_slices=ubatch_slices,
     )
+    if pcp_ep_token_sizes is not None:
+        additional_kwargs["pcp_ep_token_sizes"] = pcp_ep_token_sizes
 
     forward_context = create_forward_context(
         attn_metadata,

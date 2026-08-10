@@ -6,7 +6,13 @@ import numpy as np
 import torch
 
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
+from vllm.distributed.parallel_state import (
+    get_dcp_group,
+    get_dp_group,
+    get_ep_group,
+    get_pcp_group,
+    get_tp_group,
+)
 from vllm.logger import init_logger
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -51,6 +57,7 @@ class PCPManager:
         req_states: RequestState | None = None,
         max_num_reqs: int | None = None,
         max_num_tokens: int | None = None,
+        max_num_global_tokens: int | None = None,
         block_tables: BlockTables | None = None,
         dcp_world_size: int = 1,
         dcp_rank: int = 0,
@@ -70,6 +77,7 @@ class PCPManager:
         self._padded_gather_idx: torch.Tensor | None = None
         self._gathered_kv_write_mask: torch.Tensor | None = None
         self._pad_slot_id = torch.tensor(PAD_SLOT_ID, dtype=torch.int64, device=device)
+        self._local_token_count = torch.zeros(1, dtype=torch.int32, device=device)
 
         max_num_local_reqs = 2 * max_num_reqs if max_num_reqs is not None else None
         self._input_buffers = (
@@ -100,14 +108,15 @@ class PCPManager:
         num_kv_cache_groups = (
             block_tables.num_kv_cache_groups if block_tables is not None else 0
         )
+        max_num_global_tokens = max_num_global_tokens or max_num_tokens
         self._global_batch_slot_mappings = (
             torch.empty(
                 num_kv_cache_groups,
-                max_num_tokens,
+                max_num_global_tokens,
                 dtype=torch.int64,
                 device=device,
             )
-            if max_num_tokens is not None and num_kv_cache_groups > 0
+            if max_num_global_tokens is not None and num_kv_cache_groups > 0
             else None
         )
         self._gathered_kv_slot_mappings = (
@@ -120,6 +129,50 @@ class PCPManager:
             if max_num_tokens is not None and num_kv_cache_groups > 0
             else None
         )
+
+    def coordinate_dp_ep_token_sizes(
+        self,
+        local_num_tokens: int,
+    ) -> tuple[torch.Tensor, list[int]] | None:
+        """Coordinate PCP-sharded token counts for DP + replicated TP + EP."""
+        dp_size = get_dp_group().world_size
+        if dp_size == 1:
+            return None
+        tp_size = get_tp_group().world_size
+
+        self._local_token_count.fill_(local_num_tokens)
+        ep_sizes_tensor = get_ep_group().all_gather(self._local_token_count, dim=0)
+        ep_sizes_cpu = ep_sizes_tensor.to(device="cpu", dtype=torch.int32)
+        expected_size = dp_size * self.pcp_world_size * tp_size
+        if ep_sizes_cpu.numel() != expected_size:
+            raise RuntimeError(
+                "Unexpected EP token-count shape for PCP+DP+TP: "
+                f"expected {expected_size}, got {ep_sizes_cpu.numel()}"
+            )
+
+        # EP ranks are laid out as [DP, PCP, TP]. The DS V4 NVIDIA model keeps
+        # PCP-local activations replicated across TP ranks at the MoE boundary,
+        # so both TP ranks publish the full PCP-local count to AG/RS. Keep one
+        # copy per DP/PCP pair for DPMetadata.
+        ep_sizes_cpu = ep_sizes_cpu.reshape(dp_size, self.pcp_world_size, tp_size)
+        logical_sizes_cpu = ep_sizes_cpu[..., 0]
+        if not torch.equal(
+            ep_sizes_cpu,
+            logical_sizes_cpu.unsqueeze(-1).expand_as(ep_sizes_cpu),
+        ):
+            raise RuntimeError(
+                "TP ranks reported inconsistent PCP-local token counts: "
+                f"{ep_sizes_cpu.tolist()}"
+            )
+
+        dp_sizes_cpu = logical_sizes_cpu[:, self.pcp_rank].contiguous()
+        pcp_ep_sizes = (
+            logical_sizes_cpu.unsqueeze(-1)
+            .expand(dp_size, self.pcp_world_size, tp_size)
+            .reshape(-1)
+            .tolist()
+        )
+        return dp_sizes_cpu, pcp_ep_sizes
 
     @staticmethod
     def validate_config(
@@ -673,6 +726,10 @@ def maybe_build_pcp_manager(
         req_states=req_states,
         max_num_reqs=vllm_config.scheduler_config.max_num_seqs,
         max_num_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
+        max_num_global_tokens=(
+            vllm_config.scheduler_config.max_num_scheduled_tokens
+            or vllm_config.scheduler_config.max_num_batched_tokens
+        ),
         block_tables=block_tables,
         dcp_world_size=dcp_size,
         dcp_rank=dcp_rank,

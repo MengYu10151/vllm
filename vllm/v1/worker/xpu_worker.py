@@ -52,11 +52,12 @@ class XPUWorker(Worker):
             dp_local_rank = parallel_config.data_parallel_rank_local
             if dp_local_rank is None:
                 dp_local_rank = parallel_config.data_parallel_index
-            tp_pp_world_size = (
+            tp_pp_pcp_world_size = (
                 parallel_config.pipeline_parallel_size
                 * parallel_config.tensor_parallel_size
+                * parallel_config.prefill_context_parallel_size
             )
-            self.local_rank += dp_local_rank * tp_pp_world_size
+            self.local_rank += dp_local_rank * tp_pp_pcp_world_size
 
             visible_device_count = torch.accelerator.device_count()
             assert self.local_rank < visible_device_count, (
