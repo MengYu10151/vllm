@@ -381,12 +381,13 @@ class DeepseekCompressor(nn.Module):
         slot_mapping = state_metadata.slot_mapping
         block_table = state_metadata.block_table
         block_size = state_metadata.block_size
+        num_decode_tokens = state_metadata.num_decode_tokens
         pcp_world_size = self.vllm_config.parallel_config.prefill_context_parallel_size
         local_num_tokens = kv.shape[0]
 
         if pcp_world_size > 1:
             assert token_to_req_indices is not None
-            assert state_metadata.num_decode_tokens is not None
+            assert num_decode_tokens is not None
             if token_to_req_indices.shape[0] < local_num_tokens:
                 padded_req_indices = torch.zeros(
                     local_num_tokens,
@@ -427,7 +428,7 @@ class DeepseekCompressor(nn.Module):
             cache_inputs, slot_mapping = _gather_prefill_cache_inputs(
                 comm_inputs,
                 slot_mapping,
-                state_metadata.num_decode_tokens,
+                num_decode_tokens,
             )
             if state_scale_for_comm is not None:
                 gathered_state, gathered_scale, gathered_metadata = cache_inputs
@@ -495,11 +496,12 @@ class DeepseekCompressor(nn.Module):
         cos_sin_cache = rotary_emb.cos_sin_cache
         k_cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
         if pcp_world_size > 1:
+            assert num_decode_tokens is not None
             k_cache_metadata = SimpleNamespace(
                 slot_mapping=get_pcp_cache_slot_mapping(
                     k_cache_metadata.slot_mapping,
                     local_num_tokens,
-                    state_metadata.num_decode_tokens,
+                    num_decode_tokens,
                 )
             )
         k_cache_layer = self._static_forward_context[self.k_cache_prefix]
@@ -535,10 +537,10 @@ class DeepseekCompressor(nn.Module):
         elif self._use_two_stage_fused_compressor:
             # head=512 cr>=128 (no overlap): two-pass split compressor on the
             # prefill suffix, single-pass on the decode prefix.
-            assert state_metadata.num_decode_tokens is not None
+            assert num_decode_tokens is not None
             compress_norm_rope_store_fn = compress_norm_rope_store_two_stage_triton
             extra_kwargs = {
-                "num_decode_tokens": state_metadata.num_decode_tokens,
+                "num_decode_tokens": num_decode_tokens,
                 "compress_scratch": self._compress_scratch,
             }
         else:
